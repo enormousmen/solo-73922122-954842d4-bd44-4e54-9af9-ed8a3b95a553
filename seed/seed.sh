@@ -28,5 +28,15 @@ $CLI SETEX "session:short-lived" "$SHORT_TTL" \
   "{\"sid\":\"short-lived\",\"user\":\"temp\",\"created_at\":\"$now\",\"note\":\"expires soon\"}" \
   > /dev/null
 
-echo "[seed] done, 25 sessions. keys in old db:"
+# 2 个永久会话（无 TTL）：用于演示永久注销标记长期有效
+j=1
+while [ "$j" -le 2 ]; do
+  pn=$(printf "%02d" "$j")
+  $CLI SET "session:perm$pn" \
+    "{\"sid\":\"perm$pn\",\"user\":\"permuser$pn\",\"created_at\":\"$now\",\"note\":\"never expires\"}" \
+    > /dev/null
+  j=$((j+1))
+done
+
+echo "[seed] done, 27 sessions (24 timed 2h + 1 short ${SHORT_TTL}s + 2 permanent). keys in old db:"
 $CLI DBSIZE

@@ -75,7 +75,8 @@ def run_before_kill(c: httpx.Client):
 
     print("── 4. 暂停期间：查询/续期/注销照常 ──")
     # 4a. 持有批次内：续期一个、注销一个
-    cand = [s for s in held_sids if s != "short-lived"]
+    # s03 保留为第 8 步“到期时刻漂移”的专属见证，short-lived 有过期演示用途，都排除
+    cand = [s for s in held_sids if s not in ("short-lived", "s03")]
     renew_a, revoke_a = cand[0], cand[1]
     before = c.get(f"/api/sessions/{renew_a}").json()
     r = c.post(f"/api/sessions/{renew_a}/renew", json={"extend_seconds": 1800})
@@ -95,7 +96,7 @@ def run_before_kill(c: httpx.Client):
     lst = c.get("/api/sessions").json()["sessions"]
     pool = [s["sid"] for s in lst
             if s["source"] == "old" and s["sid"] not in held_sids
-            and s["sid"] != "short-lived" and s["valid"]]
+            and s["sid"] not in ("short-lived", "s03") and s["valid"]]
     check("还有仅在旧库的会话可操作", len(pool) >= 2, str(pool))
     renew_b, revoke_b = pool[0], pool[1]
     r = c.post(f"/api/sessions/{renew_b}/renew", json={"extend_seconds": 900})
@@ -110,38 +111,61 @@ def run_before_kill(c: httpx.Client):
     check("暂停期间可查短会话有效状态与到期时刻", v["valid"] and v["expires_at"], str(v.get("reason")))
 
     print("── 5. 写入持有批次：续期/注销的不被覆盖 ──")
+    short_in_first = "short-lived" in held_sids
+    if short_in_first:
+        # SCAN 顺序把短会话放进了第一批：先持批等它自然过期，再写入并验证丢弃
+        print("     short-lived 已在第一批，持批等待其自然过期 …")
+        deadline = time.time() + 120
+        while time.time() < deadline:
+            v = c.get("/api/sessions/short-lived").json()
+            if not v["valid"]:
+                break
+            time.sleep(2)
+        check("第一批持批期间短会话自然过期", not c.get("/api/sessions/short-lived").json()["valid"])
     st = c.post("/api/migration/step/write").json()
     check("批次写入后跳过已存在=2", st["skipped_existing"] == 2, str(st["skipped_existing"]))
-    check("批次新搬=持有数-2", st["migrated"] == held["count"] - 2, str(st["migrated"]))
+    if short_in_first:
+        check("第一批含过期丢弃 1 条", st["expired"] == 1, str(st["expired"]))
+        check("批次新搬=持有数-3(2跳过+1过期)",
+              st["migrated"] == held["count"] - 3, str(st["migrated"]))
+        v = c.get("/api/sessions/short-lived").json()
+        check("过期会话未被搬入新库(不能恢复)", not v["valid"])
+    else:
+        check("批次新搬=持有数-2", st["migrated"] == held["count"] - 2, str(st["migrated"]))
 
     print("── 6. 让短会话在“已读未写”的持有批次里过期 ──")
-    # 逐批读取，直到 short-lived 进入持有批次
-    tries = 0
-    while True:
-        st = c.post("/api/migration/step/read").json()
-        if st["held"] is None:
-            raise SystemExit("short-lived 未被读到就扫描完了？！")
-        tries += 1
-        if "short-lived" in st["held"]["sids"]:
-            print(f"     short-lived 已在持有批次（第 {tries} 次读取）: {st['held']['sids']}")
-            break
-        c.post("/api/migration/step/write")  # 不含目标，直接写入继续
-        if tries > 30:
-            raise SystemExit("读取批次次数异常")
-    # 等到它过期（暂停期间照常查询其状态变化）
-    deadline = time.time() + 120
-    expired_seen = False
-    while time.time() < deadline:
+    if short_in_first:
+        print("     已在第 5 步连同第一批验证完毕，跳过搜寻")
+    else:
+        tries = 0
+        while True:
+            r = c.post("/api/migration/step/read")
+            st = r.json()
+            if r.status_code != 200 or "held" not in st:
+                raise SystemExit(f"读取批次失败/扫描已结束: {r.status_code} {st}")
+            if st["held"] is None:
+                raise SystemExit("short-lived 未被读到就扫描完了？！")
+            tries += 1
+            if "short-lived" in st["held"]["sids"]:
+                print(f"     short-lived 已在持有批次（第 {tries} 次读取）: {st['held']['sids']}")
+                break
+            c.post("/api/migration/step/write")  # 不含目标，直接写入继续
+            if tries > 30:
+                raise SystemExit("读取批次次数异常")
+        # 等到它过期（暂停期间照常查询其状态变化）
+        deadline = time.time() + 120
+        expired_seen = False
+        while time.time() < deadline:
+            v = c.get("/api/sessions/short-lived").json()
+            if not v["valid"]:
+                expired_seen = True
+                break
+            time.sleep(2)
+        check("暂停期间短会话自然过期（查询可见）", expired_seen)
+        st = c.post("/api/migration/step/write").json()
+        check("过期会话被丢弃(expired>=1)", st["expired"] >= 1, str(st["expired"]))
         v = c.get("/api/sessions/short-lived").json()
-        if not v["valid"]:
-            expired_seen = True
-            break
-        time.sleep(2)
-    check("暂停期间短会话自然过期（查询可见）", expired_seen)
-    st = c.post("/api/migration/step/write").json()
-    check("过期会话被丢弃(expired>=1)", st["expired"] >= 1, str(st["expired"]))
-    v = c.get("/api/sessions/short-lived").json()
-    check("过期会话未被搬入新库(不能恢复)", not v["valid"])
+        check("过期会话未被搬入新库(不能恢复)", not v["valid"])
 
     print("── 7. 继续自动搬运至完成 ──")
     c.post("/api/migration/start")
@@ -155,9 +179,11 @@ def run_before_kill(c: httpx.Client):
     check("搬运完成", st["status"] == "done", st["status"])
     print(f"     计数: migrated={st['migrated']} skipped={st['skipped_existing']} "
           f"expired={st['expired']} batches={st['batches']}")
-    check("全程新搬 20 条", st["migrated"] == 20, str(st["migrated"]))
+    check("全程新搬 22 条", st["migrated"] == 22, str(st["migrated"]))
     check("全程跳过 4 条(2续期+2注销)", st["skipped_existing"] == 4, str(st["skipped_existing"]))
     check("全程过期丢弃 1 条", st["expired"] == 1, str(st["expired"]))
+    check("注销护栏跳过 2 条(两个注销会话)", st.get("revoked_skips") == 2,
+          str(st.get("revoked_skips")))
 
     print("── 8. 搬运保留原到期时刻；新库为准 ──")
     s03 = c.get("/api/sessions/s03").json()
@@ -180,7 +206,7 @@ def run_before_kill(c: httpx.Client):
         time.sleep(0.5)
     check("重跑完成", st["status"] == "done")
     check("重跑新搬 0 条", st["migrated"] == 0, str(st["migrated"]))
-    check("重跑全部跳过(24)", st["skipped_existing"] == 24, str(st["skipped_existing"]))
+    check("重跑全部跳过(26=24常规+2永久)", st["skipped_existing"] == 26, str(st["skipped_existing"]))
     v = c.get(f"/api/sessions/{renew_a}").json()
     check("重跑后续期状态未被改回", v["valid"] and v["source"] == "new"
           and v["data"].get("renew_count") == 1)

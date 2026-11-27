@@ -1,0 +1,3 @@
+-r requirements.txt
+# 仅 scripts/ 下的端到端试跑脚本需要（镜像本身不安装，见 .dockerignore）
+httpx>=0.28,<1

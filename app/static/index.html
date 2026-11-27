@@ -47,6 +47,24 @@
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .hint { color: var(--muted); font-size: 12px; }
   .v-ok { color: var(--ok); } .v-bad { color: var(--bad); }
+  .qsum { display: none; gap: 14px; flex-wrap: wrap; align-items: center;
+          border: 1px solid var(--bd); border-radius: 6px; padding: 8px 12px;
+          margin-bottom: 8px; font-size: 13px; background: #f6f8fa; }
+  .qsum .k { color: var(--muted); }
+  .qsum b { font-size: 13px; }
+  .tag-rev { background: #ffebe9; color: var(--bad); border: 1px solid #ffb3ad;
+             border-radius: 12px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+  .tag-ok { background: #dafbe1; color: var(--ok); border: 1px solid #aceebb;
+            border-radius: 12px; padding: 2px 10px; font-size: 12px; font-weight: 600; }
+  .tag-muted { background: #eaeef2; color: var(--muted); border-radius: 12px;
+               padding: 2px 10px; font-size: 12px; }
+  .held .revoked-in-held { color: var(--bad); font-weight: 700; text-decoration: line-through; }
+  table.cmp td.num, table.cmp th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .save-big { color: var(--ok); font-size: 22px; font-weight: 700; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 820px) { .grid2 { grid-template-columns: 1fr; } }
+  .mini { font-size: 12px; color: var(--muted); }
+  code { background: #eff1f3; border-radius: 4px; padding: 1px 5px; font-size: 12px; }
 </style>
 </head>
 <body>
@@ -83,13 +101,41 @@
       <button onclick="renew()">续期</button>
       <button class="danger" onclick="revoke()">注销</button>
     </div>
+    <div class="qsum" id="qsum"></div>
     <pre id="result">（查询结果）</pre>
   </section>
 
   <section>
-    <h2>③ 会话列表（新旧库合并视图，点击行填入查询框）</h2>
+    <h2>③ 注销标记存得更省：旧 JSON 逐条写 vs 紧凑标记 + 配套索引</h2>
+    <p class="hint" style="margin-top:0">
+      用<b>同一批</b>会话（含限时与永久两种）分别按旧写法和优化写法真实写入新 Redis 的独立对比库，
+      用 <code>MEMORY USAGE … SAMPLES 0</code> 读取 Redis 实际 RAM 字节；优化写法的配套索引
+      <code>rev:idx</code>（永久注销护栏，也负责账号/注销时刻查询）一并计入。
+      限时标记 <code>rev:mark:&lt;sid&gt;</code> 带原剩余寿命 TTL，到期由 Redis 自动回收；永久会话不设 TTL。
+    </p>
+    <div class="row">
+      <label class="mini">每批总数
+        <input type="number" id="bmTotal" value="240" min="2" max="5000" style="width:90px">
+      </label>
+      <label class="mini">其中永久
+        <input type="number" id="bmPerm" value="48" min="0" max="5000" style="width:90px">
+      </label>
+      <button class="primary" onclick="runBenchmark()">生成同批样本并测量字节</button>
+      <button onclick="cleanupBenchmark()">清理对比样本</button>
+      <span id="bmMsg" class="hint"></span>
+    </div>
+    <div id="bmResult" style="margin-top:12px"></div>
+    <h2 style="margin-top:14px;font-size:14px">当前真实数据占用（db0）</h2>
+    <div id="liveStats" class="mini">（刷新中…）</div>
+  </section>
+
+  <section>
+    <h2>④ 会话列表（新旧库 + 注销索引合并视图，点击行填入查询框）</h2>
     <table>
-      <thead><tr><th>会话 ID</th><th>用户</th><th>有效</th><th>来源</th><th>到期时刻 (UTC)</th></tr></thead>
+      <thead><tr>
+        <th>会话 ID</th><th>账号</th><th>状态</th><th>注销时刻 (UTC)</th>
+        <th>来源</th><th>到期/标记回收 (UTC)</th>
+      </tr></thead>
       <tbody id="rows"></tbody>
     </table>
   </section>
@@ -104,7 +150,8 @@ const api = async (path, method='GET', body=null) => {
   if (!r.ok) throw {status: r.status, data};
   return data;
 };
-const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const esc = s => String(s ?? '').replace(/[&<>"']/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 async function refresh() {
   try {
@@ -125,14 +172,19 @@ async function refresh() {
     $('counters').innerHTML =
       `<span>已搬运 <b>${st.migrated}</b></span>` +
       `<span>跳过已存在 <b>${st.skipped_existing}</b></span>` +
+      `<span>🛡 注销护栏跳过 <b>${st.revoked_skips ?? 0}</b></span>` +
       `<span>过期丢弃 <b>${st.expired}</b></span>` +
       `<span>批次数 <b>${st.batches}</b></span>` +
       `<span>游标 <b>${esc(st.cursor)}</b></span>`;
     $('msg').textContent = st.message ? `提示：${st.message}` : '';
     if (st.held) {
       $('held').style.display = 'block';
+      const rev = new Set(st.held.revoked_sids || []);
+      const sidHtml = st.held.sids.map(s =>
+        rev.has(s) ? `<span class="revoked-in-held" title="已注销，写入时护栏会拦截">${esc(s)} 🛡已注销</span>`
+                   : esc(s)).join('、');
       $('held').innerHTML = `⏸ 持有批次 ${st.held.count} 条（${esc(st.held.read_at)} 读入，尚未写入）：` +
-        esc(st.held.sids.join('、'));
+        sidHtml;
     } else {
       $('held').style.display = 'none';
     }
@@ -155,41 +207,169 @@ async function disableFallback() {
 
 function show(v) { $('result').textContent = JSON.stringify(v, null, 2); }
 
+function fmtTime(s) { return s ? esc(s) : '—'; }
+
+function presentView(v) {
+  show(v);
+  const box = $('qsum');
+  if (!v || typeof v !== 'object') { box.style.display = 'none'; return; }
+  box.style.display = 'flex';
+  if (v.reason === 'revoked' || v.revoked === true) {
+    let marker = '';
+    if (v.revoke_format === 'optimized-compact') {
+      if (v.marker_present === false)
+        marker = `<span class="tag-muted">限时标记已回收 · 永久索引仍在</span>`;
+      else if (v.marker_permanent)
+        marker = `<span class="tag-muted">永久标记长期有效</span>`;
+      else
+        marker = `<span class="tag-muted">限时标记 ${v.marker_ttl_seconds ?? '?'}s 后回收</span>`;
+    } else if (v.revoke_format === 'legacy-json') {
+      marker = `<span class="tag-muted">旧版 JSON 墓碑（仍可查询）</span>`;
+    }
+    box.innerHTML =
+      `<span class="tag-rev">已注销</span>` +
+      `<span><span class="k">账号：</span><b>${esc(v.user ?? '（未知）')}</b></span>` +
+      `<span><span class="k">注销时刻：</span><b>${fmtTime(v.revoked_at)}</b></span>` +
+      marker;
+  } else if (v.valid) {
+    box.innerHTML =
+      `<span class="tag-ok">有效</span>` +
+      `<span><span class="k">账号：</span><b>${esc(v.user ?? v.data?.user ?? '—')}</b></span>` +
+      `<span><span class="k">来源：</span><b>${esc(v.source ?? '—')}</b></span>` +
+      `<span><span class="k">到期：</span><b>${fmtTime(v.expires_at)}</b></span>`;
+  } else {
+    box.innerHTML =
+      `<span class="tag-muted">无效（${esc(v.reason || 'unknown')}）</span>` +
+      `<span><span class="k">SID：</span><b>${esc(v.sid ?? '')}</b></span>`;
+  }
+}
+
+function presentError(e) {
+  // 409 体为 {detail:{msg, view}}，尽量把其中的视图也渲染成摘要
+  const view = e?.data?.detail?.view;
+  if (view) presentView(view); else { $('qsum').style.display = 'none'; show(e.data); }
+}
+
 async function query() {
   const sid = $('sid').value.trim(); if (!sid) return;
-  try { show(await api('/api/sessions/' + encodeURIComponent(sid))); }
-  catch (e) { show(e.data); }
+  try { presentView(await api('/api/sessions/' + encodeURIComponent(sid))); }
+  catch (e) { presentError(e); }
 }
 
 async function renew() {
   const sid = $('sid').value.trim(); if (!sid) return;
   const ext = parseInt($('extend').value || '1800', 10);
-  try { show(await api(`/api/sessions/${encodeURIComponent(sid)}/renew`, 'POST', {extend_seconds: ext})); }
-  catch (e) { show(e.data); }
-  refresh(); loadList();
+  try { presentView(await api(`/api/sessions/${encodeURIComponent(sid)}/renew`, 'POST', {extend_seconds: ext})); }
+  catch (e) { presentError(e); }
+  refresh(); loadList(); loadStats();
 }
 
 async function revoke() {
   const sid = $('sid').value.trim(); if (!sid) return;
-  try { show(await api(`/api/sessions/${encodeURIComponent(sid)}/revoke`, 'POST')); }
-  catch (e) { show(e.data); }
-  refresh(); loadList();
+  try { presentView(await api(`/api/sessions/${encodeURIComponent(sid)}/revoke`, 'POST')); }
+  catch (e) { presentError(e); }
+  refresh(); loadList(); loadStats();
+}
+
+function statusCell(s) {
+  if (s.revoked || s.reason === 'revoked') {
+    let tip = s.revoke_format === 'legacy-json' ? '旧 JSON 墓碑'
+      : (s.marker_present === false ? '限时标记已回收，永久索引仍拦截复活' : '紧凑标记 + 索引');
+    return `<span class="tag-rev" title="${esc(tip)}">已注销</span>`;
+  }
+  if (s.valid) return '<span class="tag-ok">有效</span>';
+  return `<span class="tag-muted">无效${s.reason ? ' · ' + esc(s.reason) : ''}</span>`;
 }
 
 async function loadList() {
   try {
     const d = await api('/api/sessions');
     $('rows').innerHTML = d.sessions.map(s =>
-      `<tr onclick="document.getElementById('sid').value='${esc(s.sid)}';query()">` +
-      `<td>${esc(s.sid)}</td><td>${esc(s.user ?? '')}</td>` +
-      `<td class="${s.valid ? 'v-ok' : 'v-bad'}">${s.valid ? '有效' : '无效' + (s.reason ? '（' + esc(s.reason) + '）' : '')}</td>` +
-      `<td>${esc(s.source ?? '—')}</td><td>${esc(s.expires_at ?? '—')}</td></tr>`).join('');
+      `<tr data-sid="${esc(s.sid)}" style="cursor:pointer">` +
+      `<td>${esc(s.sid)}</td>` +
+      `<td>${esc(s.user ?? '')}</td>` +
+      `<td>${statusCell(s)}</td>` +
+      `<td>${fmtTime(s.revoked_at)}</td>` +
+      `<td>${esc(s.source ?? '—')}</td>` +
+      `<td>${fmtTime(s.expires_at)}</td></tr>`).join('');
   } catch (e) { /* 忽略列表刷新失败 */ }
 }
 
-refresh(); loadList();
+// 事件委托：点击行填入查询框（避免在行内 onclick 里处理引号转义）
+$('rows').addEventListener('click', (ev) => {
+  const tr = ev.target.closest('tr[data-sid]');
+  if (!tr) return;
+  $('sid').value = tr.dataset.sid;
+  query();
+});
+
+function fmtBytes(n) {
+  if (n == null) return '—';
+  if (n < 1024) return n + ' B';
+  return (n / 1024).toFixed(2) + ' KiB';
+}
+
+function renderBenchmark(b) {
+  const o = b.old_json, n = b.optimized;
+  $('bmResult').innerHTML =
+    `<div class="grid2">
+      <table class="cmp">
+        <thead><tr><th>方案</th><th class="num">标记键字节</th><th class="num">配套索引</th><th class="num">合计实际字节</th><th class="num">每条平均</th></tr></thead>
+        <tbody>
+          <tr><td>${esc(o.label)}</td>
+              <td class="num">${fmtBytes(o.marker_bytes)}</td>
+              <td class="num">0</td>
+              <td class="num"><b>${fmtBytes(o.total_bytes)}</b> (${o.total_bytes} B)</td>
+              <td class="num">${o.avg_bytes} B</td></tr>
+          <tr><td>${esc(n.label)}</td>
+              <td class="num">${fmtBytes(n.marker_bytes)}<div class="mini">${n.marker_keys} 个标记键</div></td>
+              <td class="num">${fmtBytes(n.index_bytes)}<div class="mini">${esc(n.index_key)} · ${n.index_fields} 字段</div></td>
+              <td class="num"><b>${fmtBytes(n.total_bytes)}</b> (${n.total_bytes} B)</td>
+              <td class="num">${n.avg_bytes} B</td></tr>
+        </tbody>
+      </table>
+      <div style="display:flex;flex-direction:column;justify-content:center;gap:6px">
+        <div class="mini">同批样本：共 ${b.batch.total} 个 = 限时 ${b.batch.timed}（TTL ${b.batch.timed_ttl_seconds}s）+ 永久 ${b.batch.permanent}；测量库 db${b.db}；方法 ${esc(b.measured_with)}</div>
+        <div><span class="save-big">省 ${fmtBytes(b.saved_bytes)}（${b.saved_pct}%）</span></div>
+        <div class="mini">即 ${b.old_json.total_bytes} B → ${b.optimized.total_bytes} B；测量时刻 ${esc(b.measured_at)}</div>
+      </div>
+    </div>`;
+}
+
+async function runBenchmark() {
+  const total = parseInt($('bmTotal').value || '240', 10);
+  const permanent = parseInt($('bmPerm').value || '48', 10);
+  $('bmMsg').textContent = '正在写入并测量…';
+  try {
+    const b = await api('/api/revocation/benchmark', 'POST', {total, permanent});
+    renderBenchmark(b);
+    $('bmMsg').textContent = '完成';
+  } catch (e) {
+    $('bmMsg').textContent = '测量失败：' + JSON.stringify(e.data || e);
+  }
+}
+
+async function cleanupBenchmark() {
+  $('bmMsg').textContent = '清理中…';
+  try { await api('/api/revocation/benchmark', 'DELETE'); $('bmResult').innerHTML = ''; $('bmMsg').textContent = '对比样本已清理'; }
+  catch (e) { $('bmMsg').textContent = '清理失败：' + JSON.stringify(e.data || e); }
+}
+
+async function loadStats() {
+  try {
+    const s = await api('/api/revocation/stats');
+    const o = s.optimized, l = s.legacy_json;
+    $('liveStats').innerHTML =
+      `优化结构：标记键 <b>${o.marker_keys}</b> 个（限时 ${o.timed_markers} / 永久 ${o.permanent_markers}）` +
+      `占 <b>${o.marker_bytes} B</b>；配套索引 <code>${esc(o.index_key)}</code> ${o.index_fields} 字段占 <b>${o.index_bytes} B</b>；` +
+      `合计 <b>${o.total_bytes} B</b>。　旧 JSON 墓碑：<b>${l.tombstone_keys}</b> 个，占 <b>${l.bytes} B</b>。`;
+  } catch (e) { $('liveStats').textContent = '占用统计不可用（' + JSON.stringify(e.data || e) + '）'; }
+}
+
+refresh(); loadList(); loadStats(); runBenchmark();
 setInterval(() => { refresh(); }, 2000);
 setInterval(loadList, 5000);
+setInterval(loadStats, 5000);
 </script>
 </body>
 </html>

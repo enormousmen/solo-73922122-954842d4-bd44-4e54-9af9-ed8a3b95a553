@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 import redis
 
-from . import config
+from . import config, revocation
 from .db import new_client, old_client
 
 
@@ -45,6 +45,7 @@ class MigrationEngine:
             "cursor": raw.get("cursor", "0"),
             "migrated": int(raw.get("migrated", 0)),
             "skipped_existing": int(raw.get("skipped_existing", 0)),
+            "revoked_skips": int(raw.get("revoked_skips", 0)),
             "expired": int(raw.get("expired", 0)),
             "batches": int(raw.get("batches", 0)),
             "fallback_enabled": raw.get("fallback_enabled", "1") == "1",
@@ -69,9 +70,18 @@ class MigrationEngine:
         st = self._state()
         held = None
         if self._held is not None:
+            held_sids = [it["key"][len(config.SESSION_PREFIX):]
+                         for it in self._held["items"]]
+            revoked_sids: list[str] = []
+            try:
+                vals = new_client().hmget(config.REVOKE_INDEX_KEY, held_sids)
+                revoked_sids = [sid for sid, v in zip(held_sids, vals) if v]
+            except redis.RedisError:
+                pass
             held = {
                 "count": len(self._held["items"]),
-                "sids": [it["key"][len(config.SESSION_PREFIX):] for it in self._held["items"]],
+                "sids": held_sids,
+                "revoked_sids": revoked_sids,
                 "read_at": self._held["read_at_wall"],
             }
         try:
@@ -158,8 +168,8 @@ class MigrationEngine:
                 raise MigrationConflict("自动搬运进行中，请先暂停")
             self._held = None
             self._save(status="idle", cursor="0", migrated=0, skipped_existing=0,
-                       expired=0, batches=0,
-                       message="已重置，可重新搬运（已存在/墓碑键仍不会被覆盖）")
+                       revoked_skips=0, expired=0, batches=0,
+                       message="已重置，可重新搬运（已存在/注销护栏键仍不会被覆盖）")
             self._log("重置搬运状态（计数与游标清零）")
         return self.status()
 
@@ -245,46 +255,62 @@ class MigrationEngine:
         self._log(f"读出 {len(items)} 条（游标 {cursor} → {next_cursor}），等待写入")
 
     def _write_held_locked(self) -> None:
-        """把持有批次写入新库：保留原到期时刻；NX 不覆盖；过期丢弃。"""
+        """把持有批次写入新库：保留原到期时刻；护栏/NX 不覆盖；过期丢弃。
+
+        写入用 revocation.MIGRATE_LUA 原子完成“注销护栏检查 + 存在性检查 + SET”，
+        因此批次读出后、写入前在网页上注销的会话一定保持注销，哪怕其限时标记
+        已经 TTL 回收 —— 永久 rev:idx 护栏仍在。
+        """
         new = new_client()
         held = self._held
         assert held is not None
         self._held = None
         elapsed_ms = (time.monotonic() - held["read_at"]) * 1000.0
-        migrated = skipped = expired = 0
+        migrated = skipped = expired = revoked = 0
         skipped_sids: list[str] = []
         expired_sids: list[str] = []
+        revoked_sids: list[str] = []
         plen = len(config.SESSION_PREFIX)
+        idx_key = config.REVOKE_INDEX_KEY
         for it in held["items"]:
             key, val, pttl = it["key"], it["value"], it["pttl_ms"]
-            if pttl == -1:  # 旧库中无过期时间：原样保留
-                if new.set(key, val, nx=True):
-                    migrated += 1
-                else:
-                    skipped += 1
-                    skipped_sids.append(key[plen:])
-                continue
-            remaining = int(pttl - elapsed_ms)
-            if remaining <= 0:
-                # 暂停期间已过期：丢弃，绝不复活
-                expired += 1
-                expired_sids.append(key[plen:])
-                continue
-            if new.set(key, val, px=remaining, nx=True):
-                migrated += 1
+            sid = key[plen:]
+            if pttl == -1:  # 旧库中无过期时间：原样保留（永久）
+                rc = new.eval(revocation.MIGRATE_LUA, 2,
+                              key, idx_key, sid, "", val)
             else:
-                # 新库已有（续期过/已注销墓碑/此前搬过）：以新库为准，跳过
+                remaining = int(pttl - elapsed_ms)
+                if remaining <= 0:
+                    # 暂停期间已过期：丢弃，绝不复活
+                    expired += 1
+                    expired_sids.append(sid)
+                    continue
+                rc = new.eval(revocation.MIGRATE_LUA, 2,
+                              key, idx_key, sid, str(remaining), val)
+            if rc == "MIGRATED":
+                migrated += 1
+            elif rc == "REVOKED":
+                # 读出后被注销（紧凑索引护栏，可能限时标记都已回收）：绝不写回
+                revoked += 1
                 skipped += 1
-                skipped_sids.append(key[plen:])
+                revoked_sids.append(sid)
+                skipped_sids.append(sid)
+            else:  # EXISTS：新库已有（续期新值/旧 JSON 墓碑/此前搬过）
+                skipped += 1
+                skipped_sids.append(sid)
         st = self._state()
         self._save(cursor=held["next_cursor"],
                    migrated=st["migrated"] + migrated,
                    skipped_existing=st["skipped_existing"] + skipped,
+                   revoked_skips=st["revoked_skips"] + revoked,
                    expired=st["expired"] + expired,
                    batches=st["batches"] + 1)
         parts = [f"写入批次：新搬 {migrated}"]
         if skipped:
-            parts.append(f"跳过已存在 {skipped}（{'、'.join(skipped_sids)}）")
+            parts.append(f"跳过已存在/已注销 {skipped}（{'、'.join(skipped_sids)}）")
+        if revoked:
+            self._log(f"🛡 其中 {revoked} 条命中注销护栏，未复活："
+                      f"{'、'.join(revoked_sids)}（限时标记若已回收，永久索引仍拦截）")
         if expired:
             parts.append(f"过期丢弃 {expired}（{'、'.join(expired_sids)}）")
         self._log("；".join(parts))
